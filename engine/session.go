@@ -264,6 +264,13 @@ func (e *session) pump(ctx context.Context, m *masqueTunnel) error {
 	var wg sync.WaitGroup
 	wg.Add(2)
 
+	// 取消时主动关隧道：读方向是阻塞在隧道上的，不关它 pump 永远等不到 errCh，
+	// stop() 就会卡在 <-done 上（这是最容易被忽略的死锁点）。
+	go func() {
+		<-pctx.Done()
+		m.close()
+	}()
+
 	// TUN -> 隧道
 	go func() {
 		defer wg.Done()
