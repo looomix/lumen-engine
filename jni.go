@@ -11,6 +11,7 @@ extern void lumen_putstr(JNIEnv *, jstring, const char *);
 import "C"
 
 import (
+	"fmt"
 	"strings"
 	"unsafe"
 
@@ -20,14 +21,17 @@ import (
 /*
 JNI 接口面很小，全部是同步调用，不做任何 Java 回调：
 
-  nativeStart(fd, mtu, mode, profileJson, override) -> "" 表示已启动，否则是错误原因
-  nativeStop()                                      -> 关闭当前隧道
-  nativeState()                                     -> "phase|info"
-  nativeLogs()                                      -> 自上次拉取以来的日志
-  nativeRegister()                                  -> 新档案 JSON，失败返回 "ERR: ..."
-  nativeLastGood()                                  -> 上次成功的入口 IP
+  nativeStart(tunFd, mtu, mode, profileJson, udpFd, tcpFd, override) -> "" 表示已启动，否则是错误原因
+  nativeStop()      -> 关闭当前隧道
+  nativeState()     -> "phase|info"
+  nativeLogs()      -> 自上次拉取以来的日志
+  nativeStats()     -> "up|down" 字节数
+  nativeRegister()  -> 新档案 JSON，失败返回 "ERR: ..."
+  nativeLastGood()  -> 上次成功的入口 IP
 
-Kotlin 侧只需轮询 nativeState / nativeLogs，不涉及线程亲和与引用管理。
+udpFd / tcpFd 必须是应用侧已经 protect 过的 socket（-1 表示没有）：
+Android 的 VpnService 会接管全部流量，隧道自己的 socket 必须先 protect，
+否则握手包会被自己的 TUN 吞掉。
 */
 
 func jstrOut(env unsafe.Pointer, s string) C.jstring {
@@ -44,7 +48,8 @@ func jstrIn(env unsafe.Pointer, s C.jstring) (string, func()) {
 
 //export Java_com_lumen_network_core_GoEngine_nativeStart
 func Java_com_lumen_network_core_GoEngine_nativeStart(env unsafe.Pointer, cls C.jobject,
-	fd C.jint, mtu C.jint, mode C.jstring, profile C.jstring, override C.jstring) C.jstring {
+	fd C.jint, mtu C.jint, mode C.jstring, profile C.jstring,
+	udpFd C.jint, tcpFd C.jint, override C.jstring) C.jstring {
 
 	modeStr, freeMode := jstrIn(env, mode)
 	defer freeMode()
@@ -53,7 +58,8 @@ func Java_com_lumen_network_core_GoEngine_nativeStart(env unsafe.Pointer, cls C.
 	overrideStr, freeOverride := jstrIn(env, override)
 	defer freeOverride()
 
-	err := engine.Start(int(fd), int(mtu), strings.ToLower(strings.TrimSpace(modeStr)), profileStr, strings.TrimSpace(overrideStr))
+	err := engine.Start(int(fd), int(mtu), strings.ToLower(strings.TrimSpace(modeStr)),
+		profileStr, strings.TrimSpace(overrideStr), int(udpFd), int(tcpFd))
 	if err != nil {
 		return jstrOut(env, err.Error())
 	}
@@ -73,6 +79,12 @@ func Java_com_lumen_network_core_GoEngine_nativeState(env unsafe.Pointer, cls C.
 //export Java_com_lumen_network_core_GoEngine_nativeLogs
 func Java_com_lumen_network_core_GoEngine_nativeLogs(env unsafe.Pointer, cls C.jobject) C.jstring {
 	return jstrOut(env, engine.Logs())
+}
+
+//export Java_com_lumen_network_core_GoEngine_nativeStats
+func Java_com_lumen_network_core_GoEngine_nativeStats(env unsafe.Pointer, cls C.jobject) C.jstring {
+	up, down := engine.Stats()
+	return jstrOut(env, fmt.Sprintf("%d|%d", up, down))
 }
 
 //export Java_com_lumen_network_core_GoEngine_nativeLastGood
