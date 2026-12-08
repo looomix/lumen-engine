@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"github.com/yosida95/uritemplate/v3"
 	"golang.org/x/net/http2"
+	"golang.org/x/sys/unix"
 )
 
 // connectTemplate 是 CONNECT-IP 请求的 URI 模板，Cloudflare 只认这个值。
@@ -40,7 +42,6 @@ func mustHost(raw string) string {
 }
 
 // masqueTunnel 表示一条已建立的 CONNECT-IP 通道。
-// H3 下同时持有 UDP 套接字与 HTTP/3 transport；H2 下只持有 TCP 连接。
 type masqueTunnel struct {
 	ip      *connectip.Conn
 	closeMu sync.Once
@@ -60,16 +61,19 @@ func (t *masqueTunnel) close() {
 	})
 }
 
-// dialMasque 按协议拨号：useH2 为 true 走 TCP/443 + HTTP/2，否则走 QUIC/UDP/443。
-// H3 首次握手可能被后端以 PROTOCOL_VIOLATION 关掉（Cloudflare 侧已知抖动），
-// 因此对这类错误单独重试一次。
-func dialMasque(ctx context.Context, tlsCfg *tls.Config, useH2 bool, ep net.Addr) (*masqueTunnel, error) {
+// dialMasque 按协议拨号。
+//
+// udpFd / tcpFd 是 Kotlin 侧已经 protect 过的传输层 socket（-1 表示没有）：
+// Android 上 VpnService 的 TUN 会接管全部流量，隧道自己的 socket 必须先
+// protect 到物理网络，否则握手包会被自己吞掉——这是最容易踩的坑。
+// 传入 fd 时引擎只 dup 使用、不拥有；未传入时退化为自建 socket（桌面测试用）。
+func dialMasque(ctx context.Context, tlsCfg *tls.Config, useH2 bool, ep net.Addr, udpFd, tcpFd int) (*masqueTunnel, error) {
 	if useH2 {
 		tcp, ok := ep.(*net.TCPAddr)
 		if !ok || tcp == nil {
 			return nil, errors.New("H2 需要 TCP 入口")
 		}
-		return dialH2(ctx, tlsCfg, tcp)
+		return dialH2(ctx, tlsCfg, tcp, tcpFd)
 	}
 	udp, ok := ep.(*net.UDPAddr)
 	if !ok || udp == nil {
@@ -78,7 +82,7 @@ func dialMasque(ctx context.Context, tlsCfg *tls.Config, useH2 bool, ep net.Addr
 
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		tun, err := dialH3(ctx, tlsCfg, udp)
+		tun, err := dialH3(ctx, tlsCfg, udp, udpFd)
 		if err == nil {
 			return tun, nil
 		}
@@ -91,19 +95,53 @@ func dialMasque(ctx context.Context, tlsCfg *tls.Config, useH2 bool, ep net.Addr
 	return nil, lastErr
 }
 
-func dialH3(ctx context.Context, tlsCfg *tls.Config, ep *net.UDPAddr) (*masqueTunnel, error) {
-	// 本地端口交给内核随机分配，避免出口端口固定带来的特征与冲突
-	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+// dupFd 复制一个 fd 供引擎独占使用。Java 侧的 ParcelFileDescriptor 仍然持有原 fd，
+// 引擎只碰副本，谁也不会把对方的 fd 关掉（fdsan 对「跨所有者关 fd」是直接 abort）。
+func dupFd(fd int, name string) (*os.File, error) {
+	d, err := unix.Dup(fd)
 	if err != nil {
-		return nil, fmt.Errorf("udp listen: %v", err)
+		return nil, err
+	}
+	return os.NewFile(uintptr(d), name), nil
+}
+
+// udpPacketConn 取得本次拨号要用的 UDP socket。外部 fd 每次都重新 dup，
+// 这样一次失败不会把后续尝试要用的 socket 弄坏。
+func udpPacketConn(fd int) (net.PacketConn, func(), error) {
+	if fd < 0 {
+		// 本地端口交给内核随机分配，避免出口端口固定带来的特征与冲突
+		c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+		if err != nil {
+			return nil, nil, fmt.Errorf("udp listen: %v", err)
+		}
+		return c, func() { _ = c.Close() }, nil
+	}
+	// 必须自己先 dup：直接对 Java 侧 fd 建 os.File 再 Close，
+	// 会把 ParcelFileDescriptor 的 fd 关掉，bionic 的 fdsan 会直接 abort 进程。
+	f, err := dupFd(fd, "lumen-udp")
+	if err != nil {
+		return nil, nil, fmt.Errorf("dup udp fd %d: %v", fd, err)
+	}
+	pc, err := net.FilePacketConn(f)
+	_ = f.Close() // FilePacketConn 内部又 dup 了一份，这里只关我们的副本
+	if err != nil {
+		return nil, nil, fmt.Errorf("attach udp fd %d: %v", fd, err)
+	}
+	return pc, func() { _ = pc.Close() }, nil
+}
+
+func dialH3(ctx context.Context, tlsCfg *tls.Config, ep *net.UDPAddr, udpFd int) (*masqueTunnel, error) {
+	pc, closePC, err := udpPacketConn(udpFd)
+	if err != nil {
+		return nil, err
 	}
 	// ConnectionIDLength 必须显式设置，否则后端偶发 PROTOCOL_VIOLATION 断连
-	qtr := &quic.Transport{Conn: udp, ConnectionIDLength: 20}
+	qtr := &quic.Transport{Conn: pc, ConnectionIDLength: 20}
 	qcfg := &quic.Config{EnableDatagrams: true, KeepAlivePeriod: 20 * time.Second}
 
 	conn, err := qtr.Dial(ctx, ep, tlsCfg, qcfg)
 	if err != nil {
-		_ = udp.Close()
+		closePC()
 		return nil, fmt.Errorf("quic dial %s: %v", ep, err)
 	}
 
@@ -121,14 +159,14 @@ func dialH3(ctx context.Context, tlsCfg *tls.Config, ep *net.UDPAddr) (*masqueTu
 	if err != nil {
 		_ = tr.Close()
 		_ = conn.CloseWithError(0, "connect-ip dial failed")
-		_ = udp.Close()
+		closePC()
 		return nil, fmt.Errorf("connect-ip(h3): %v", err)
 	}
 	if rsp.StatusCode != http.StatusOK {
 		_ = ipConn.Close()
 		_ = tr.Close()
 		_ = conn.CloseWithError(0, "bad status")
-		_ = udp.Close()
+		closePC()
 		return nil, fmt.Errorf("connect-ip(h3) HTTP %s", rsp.Status)
 	}
 
@@ -138,40 +176,57 @@ func dialH3(ctx context.Context, tlsCfg *tls.Config, ep *net.UDPAddr) (*masqueTu
 		cleanup: []func(){
 			func() { _ = tr.Close() },
 			func() { _ = conn.CloseWithError(0, "closed") },
-			func() { _ = udp.Close() },
+			closePC,
 		},
 	}, nil
 }
 
-func dialH2(ctx context.Context, tlsCfg *tls.Config, ep *net.TCPAddr) (*masqueTunnel, error) {
+func dialH2(ctx context.Context, tlsCfg *tls.Config, ep *net.TCPAddr, tcpFd int) (*masqueTunnel, error) {
 	cfg := tlsCfg.Clone()
 	cfg.NextProtos = []string{"h2"}
 	// H2 门只接受 CONNECT 目标域名的 SNI（实测 consumer-masque.* 会被直接 reset），
 	// 证书本身仍靠公钥钉扎校验，与域名无关。
 	cfg.ServerName = connectHost
 
-	// http2.Transport 没有对外暴露关闭单条连接的接口，这里自己持有底层 TCP 连接，
-	// 隧道断开时直接关它，避免 socket 泄漏（每条 H2 通道只有一个连接）。
+	var raw net.Conn
+	if tcpFd >= 0 {
+		f, err := dupFd(tcpFd, "lumen-tcp")
+		if err != nil {
+			return nil, fmt.Errorf("dup tcp fd %d: %v", tcpFd, err)
+		}
+		c, err := net.FileConn(f)
+		_ = f.Close() // 同上：只关我们的副本
+		if err != nil {
+			return nil, fmt.Errorf("attach tcp fd %d: %v", tcpFd, err)
+		}
+		raw = c
+	} else {
+		d := &net.Dialer{Timeout: 8 * time.Second}
+		c, err := d.DialContext(ctx, "tcp", ep.String())
+		if err != nil {
+			return nil, fmt.Errorf("tcp dial %s: %v", ep, err)
+		}
+		raw = c
+	}
+
+	tc := tls.Client(raw, cfg)
+	if err := tc.HandshakeContext(ctx); err != nil {
+		_ = raw.Close()
+		return nil, fmt.Errorf("tls handshake: %v", err)
+	}
+
 	var (
-		connMu  sync.Mutex
-		rawConn net.Conn
+		connMu   sync.Mutex
+		liveConn net.Conn = tc
 	)
 	tr := &http2.Transport{
 		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
-			d := &net.Dialer{Timeout: 8 * time.Second}
-			raw, err := d.DialContext(ctx, "tcp", ep.String())
-			if err != nil {
-				return nil, err
-			}
-			tc := tls.Client(raw, cfg)
-			if err := tc.HandshakeContext(ctx); err != nil {
-				_ = raw.Close()
-				return nil, fmt.Errorf("tls handshake: %v", err)
-			}
 			connMu.Lock()
-			rawConn = tc
-			connMu.Unlock()
-			return tc, nil
+			defer connMu.Unlock()
+			if liveConn == nil {
+				return nil, errors.New("H2 连接已关闭")
+			}
+			return liveConn, nil
 		},
 	}
 
@@ -184,15 +239,12 @@ func dialH2(ctx context.Context, tlsCfg *tls.Config, ep *net.TCPAddr) (*masqueTu
 
 	ipConn, rsp, err := connectip.DialH2(ctx, client, connectTemplate, headers)
 	if err != nil {
-		connMu.Lock()
-		if rawConn != nil {
-			_ = rawConn.Close()
-		}
-		connMu.Unlock()
+		_ = tc.Close()
 		return nil, fmt.Errorf("connect-ip(h2): %v", err)
 	}
 	if rsp.StatusCode != http.StatusOK {
 		_ = ipConn.Close()
+		_ = tc.Close()
 		return nil, fmt.Errorf("connect-ip(h2) HTTP %s", rsp.Status)
 	}
 
@@ -203,10 +255,9 @@ func dialH2(ctx context.Context, tlsCfg *tls.Config, ep *net.TCPAddr) (*masqueTu
 		cleanup: []func(){
 			func() {
 				connMu.Lock()
-				if rawConn != nil {
-					_ = rawConn.Close()
-				}
+				liveConn = nil
 				connMu.Unlock()
+				_ = tc.Close()
 			},
 		},
 	}, nil
