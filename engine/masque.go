@@ -67,32 +67,22 @@ func (t *masqueTunnel) close() {
 // Android 上 VpnService 的 TUN 会接管全部流量，隧道自己的 socket 必须先
 // protect 到物理网络，否则握手包会被自己吞掉——这是最容易踩的坑。
 // 传入 fd 时引擎只 dup 使用、不拥有；未传入时退化为自建 socket（桌面测试用）。
-func dialMasque(ctx context.Context, tlsCfg *tls.Config, useH2 bool, ep net.Addr, udpFd, tcpFd int) (*masqueTunnel, error) {
-	if useH2 {
-		tcp, ok := ep.(*net.TCPAddr)
+//
+// TCP fd 是「未 connect 的受保护 socket」，由引擎在这里 connect 到具体入口：
+// 上一版在 Kotlin 侧预先连死 198.2:443，导致 H2 永远只能走那一个入口/端口。
+func dialMasque(ctx context.Context, tlsCfg *tls.Config, a attempt, sni string, udpFd, tcpFd int) (*masqueTunnel, error) {
+	if a.useH2 {
+		tcp, ok := a.addr().(*net.TCPAddr)
 		if !ok || tcp == nil {
 			return nil, errors.New("H2 需要 TCP 入口")
 		}
-		return dialH2(ctx, tlsCfg, tcp, tcpFd)
+		return dialH2(ctx, tlsCfg, tcp, sni, tcpFd)
 	}
-	udp, ok := ep.(*net.UDPAddr)
+	udp, ok := a.addr().(*net.UDPAddr)
 	if !ok || udp == nil {
 		return nil, errors.New("H3 需要 UDP 入口")
 	}
-
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		tun, err := dialH3(ctx, tlsCfg, udp, udpFd)
-		if err == nil {
-			return tun, nil
-		}
-		lastErr = err
-		if !retryableH3(err) || ctx.Err() != nil {
-			break
-		}
-		logln("h3 retry %d: %v", attempt+1, err)
-	}
-	return nil, lastErr
+	return dialH3(ctx, tlsCfg, udp, sni, udpFd)
 }
 
 // dupFd 复制一个 fd 供引擎独占使用。Java 侧的 ParcelFileDescriptor 仍然持有原 fd，
@@ -105,6 +95,20 @@ func dupFd(fd int, name string) (*os.File, error) {
 	return os.NewFile(uintptr(d), name), nil
 }
 
+// tuneUDP 放大 UDP socket 的收发缓冲。
+//
+// 高延迟链路（200ms+）上默认缓冲只有几十 KB，一次突发就会把包丢在内核里；
+// 丢包又会被 Cubic 当成拥塞信号而缩窗，表现就是「越跑越慢」。
+func tuneUDP(pc net.PacketConn) {
+	u, ok := pc.(*net.UDPConn)
+	if !ok {
+		return
+	}
+	const buf = 4 << 20
+	_ = u.SetReadBuffer(buf)
+	_ = u.SetWriteBuffer(buf)
+}
+
 // udpPacketConn 取得本次拨号要用的 UDP socket。外部 fd 每次都重新 dup，
 // 这样一次失败不会把后续尝试要用的 socket 弄坏。
 func udpPacketConn(fd int) (net.PacketConn, func(), error) {
@@ -114,6 +118,7 @@ func udpPacketConn(fd int) (net.PacketConn, func(), error) {
 		if err != nil {
 			return nil, nil, fmt.Errorf("udp listen: %v", err)
 		}
+		tuneUDP(c)
 		return c, func() { _ = c.Close() }, nil
 	}
 	// 必须自己先 dup：直接对 Java 侧 fd 建 os.File 再 Close，
@@ -127,17 +132,41 @@ func udpPacketConn(fd int) (net.PacketConn, func(), error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("attach udp fd %d: %v", fd, err)
 	}
+	tuneUDP(pc)
 	return pc, func() { _ = pc.Close() }, nil
 }
 
-func dialH3(ctx context.Context, tlsCfg *tls.Config, ep *net.UDPAddr, udpFd int) (*masqueTunnel, error) {
+func h3Config() *quic.Config {
+	return &quic.Config{
+		EnableDatagrams: true,
+		KeepAlivePeriod: 15 * time.Second,
+		// 加大 Initial 包与流/连接接收窗口：默认值在 200ms RTT 下会把
+		// 单流吞吐压到 ~20Mbps，隧道里再套 TCP 就更明显。
+		InitialPacketSize:               1350,
+		InitialStreamReceiveWindow:      2 << 20,
+		MaxStreamReceiveWindow:          8 << 20,
+		InitialConnectionReceiveWindow:  8 << 20,
+		MaxConnectionReceiveWindow:      16 << 20,
+		HandshakeIdleTimeout:            5 * time.Second,
+		MaxIdleTimeout:                  30 * time.Second,
+		// BBR：见 third_party/quic-go 里的 bbr_sender.go。默认 quic-go 只有 Cubic，
+		// 在国际链路的随机丢包下会反复缩窗。
+		CongestionControl: "bbr",
+	}
+}
+
+func dialH3(ctx context.Context, parent *tls.Config, ep *net.UDPAddr, sni string, udpFd int) (*masqueTunnel, error) {
 	pc, closePC, err := udpPacketConn(udpFd)
 	if err != nil {
 		return nil, err
 	}
+	tlsCfg := parent.Clone()
+	if sni != "" {
+		tlsCfg.ServerName = sni
+	}
 	// ConnectionIDLength 必须显式设置，否则后端偶发 PROTOCOL_VIOLATION 断连
 	qtr := &quic.Transport{Conn: pc, ConnectionIDLength: 20}
-	qcfg := &quic.Config{EnableDatagrams: true, KeepAlivePeriod: 20 * time.Second}
+	qcfg := h3Config()
 
 	conn, err := qtr.Dial(ctx, ep, tlsCfg, qcfg)
 	if err != nil {
@@ -181,32 +210,29 @@ func dialH3(ctx context.Context, tlsCfg *tls.Config, ep *net.UDPAddr, udpFd int)
 	}, nil
 }
 
-func dialH2(ctx context.Context, tlsCfg *tls.Config, ep *net.TCPAddr, tcpFd int) (*masqueTunnel, error) {
-	cfg := tlsCfg.Clone()
+func dialH2(ctx context.Context, parent *tls.Config, ep *net.TCPAddr, sni string, tcpFd int) (*masqueTunnel, error) {
+	cfg := parent.Clone()
 	cfg.NextProtos = []string{"h2"}
 	// H2 门只接受 CONNECT 目标域名的 SNI（实测 consumer-masque.* 会被直接 reset），
-	// 证书本身仍靠公钥钉扎校验，与域名无关。
-	cfg.ServerName = connectHost
+	// 证书本身仍靠公钥钉扎校验，与域名无关。轮换时改用候选 SNI，失败由上层换下一个。
+	if sni == "" {
+		sni = connectHost
+	}
+	cfg.ServerName = sni
 
 	var raw net.Conn
+	var err error
 	if tcpFd >= 0 {
-		f, err := dupFd(tcpFd, "lumen-tcp")
+		raw, err = connectTCPFd(tcpFd, ep, dialBudget)
 		if err != nil {
-			return nil, fmt.Errorf("dup tcp fd %d: %v", tcpFd, err)
+			return nil, fmt.Errorf("connect tcp fd %d -> %s: %v", tcpFd, ep, err)
 		}
-		c, err := net.FileConn(f)
-		_ = f.Close() // 同上：只关我们的副本
-		if err != nil {
-			return nil, fmt.Errorf("attach tcp fd %d: %v", tcpFd, err)
-		}
-		raw = c
 	} else {
 		d := &net.Dialer{Timeout: 8 * time.Second}
-		c, err := d.DialContext(ctx, "tcp", ep.String())
+		raw, err = d.DialContext(ctx, "tcp", ep.String())
 		if err != nil {
 			return nil, fmt.Errorf("tcp dial %s: %v", ep, err)
 		}
-		raw = c
 	}
 
 	tc := tls.Client(raw, cfg)
@@ -261,6 +287,75 @@ func dialH2(ctx context.Context, tlsCfg *tls.Config, ep *net.TCPAddr, tcpFd int)
 			},
 		},
 	}, nil
+}
+
+// connectTCPFd 在一个「已 protect、未 connect」的 socket 上做非阻塞 connect。
+//
+// 这样 H2 可以切到任意入口/端口，而 socket 仍然由 VpnService.protect() 保护：
+// 保护动作必须发生在 connect 之前，交给 Kotlin 做；连接目标由引擎决定。
+func connectTCPFd(fd int, ep *net.TCPAddr, budget time.Duration) (net.Conn, error) {
+	d, err := unix.Dup(fd)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.SetNonblock(d, true); err != nil {
+		_ = unix.Close(d)
+		return nil, err
+	}
+
+	var sa unix.Sockaddr
+	if ip4 := ep.IP.To4(); ip4 != nil {
+		s := &unix.SockaddrInet4{Port: ep.Port}
+		copy(s.Addr[:], ip4)
+		sa = s
+	} else if ip6 := ep.IP.To16(); ip6 != nil {
+		s := &unix.SockaddrInet6{Port: ep.Port}
+		copy(s.Addr[:], ip6)
+		sa = s
+	} else {
+		_ = unix.Close(d)
+		return nil, errors.New("非法 TCP 目标地址")
+	}
+
+	err = unix.Connect(d, sa)
+	if err != nil && !errors.Is(err, unix.EINPROGRESS) && !errors.Is(err, unix.EALREADY) && !errors.Is(err, unix.EINTR) {
+		_ = unix.Close(d)
+		return nil, err
+	}
+
+	deadline := time.Now().Add(budget)
+	for {
+		fds := []unix.PollFd{{Fd: int32(d), Events: unix.POLLOUT}}
+		_, perr := unix.Poll(fds, 50)
+		if perr != nil && !errors.Is(perr, unix.EINTR) {
+			_ = unix.Close(d)
+			return nil, perr
+		}
+		if fds[0].Revents&(unix.POLLOUT|unix.POLLERR|unix.POLLHUP) != 0 {
+			soErr, gerr := unix.GetsockoptInt(d, unix.SOL_SOCKET, unix.SO_ERROR)
+			if gerr != nil {
+				_ = unix.Close(d)
+				return nil, gerr
+			}
+			if soErr != 0 {
+				_ = unix.Close(d)
+				return nil, fmt.Errorf("tcp connect: %v", unix.Errno(soErr))
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = unix.Close(d)
+			return nil, errors.New("tcp connect timeout")
+		}
+	}
+
+	f := os.NewFile(uintptr(d), "lumen-tcp")
+	c, ferr := net.FileConn(f)
+	_ = f.Close() // FileConn 内部又 dup 了一份
+	if ferr != nil {
+		return nil, ferr
+	}
+	return c, nil
 }
 
 // retryableH3 只重试「后端主动按协议违约断开」这一类抖动，其他错误立即上报。

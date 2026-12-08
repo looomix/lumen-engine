@@ -38,7 +38,7 @@ func TestLiveLifecycle(t *testing.T) {
 	}
 	defer unix.Close(fds[1])
 
-	if err := Start(fds[0], 1280, "h3", raw, "", -1, -1); err != nil {
+	if err := Start(fds[0], 1280, "h3", raw, "", -1, -1, ""); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 

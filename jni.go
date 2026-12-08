@@ -1,3 +1,5 @@
+//go:build android
+
 package main
 
 /*
@@ -49,7 +51,7 @@ func jstrIn(env unsafe.Pointer, s C.jstring) (string, func()) {
 //export Java_com_lumen_network_core_GoEngine_nativeStart
 func Java_com_lumen_network_core_GoEngine_nativeStart(env unsafe.Pointer, cls C.jobject,
 	fd C.jint, mtu C.jint, mode C.jstring, profile C.jstring,
-	udpFd C.jint, tcpFd C.jint, override C.jstring) C.jstring {
+	udpFd C.jint, tcpFd C.jint, override C.jstring, rank C.jstring) C.jstring {
 
 	modeStr, freeMode := jstrIn(env, mode)
 	defer freeMode()
@@ -57,9 +59,11 @@ func Java_com_lumen_network_core_GoEngine_nativeStart(env unsafe.Pointer, cls C.
 	defer freeProfile()
 	overrideStr, freeOverride := jstrIn(env, override)
 	defer freeOverride()
+	rankStr, freeRank := jstrIn(env, rank)
+	defer freeRank()
 
 	err := engine.Start(int(fd), int(mtu), strings.ToLower(strings.TrimSpace(modeStr)),
-		profileStr, strings.TrimSpace(overrideStr), int(udpFd), int(tcpFd))
+		profileStr, strings.TrimSpace(overrideStr), int(udpFd), int(tcpFd), rankStr)
 	if err != nil {
 		return jstrOut(env, err.Error())
 	}
@@ -90,6 +94,26 @@ func Java_com_lumen_network_core_GoEngine_nativeStats(env unsafe.Pointer, cls C.
 //export Java_com_lumen_network_core_GoEngine_nativeLastGood
 func Java_com_lumen_network_core_GoEngine_nativeLastGood(env unsafe.Pointer, cls C.jobject) C.jstring {
 	return jstrOut(env, engine.LastGood())
+}
+
+//export Java_com_lumen_network_core_GoEngine_nativeProbe
+func Java_com_lumen_network_core_GoEngine_nativeProbe(env unsafe.Pointer, cls C.jobject,
+	profile C.jstring, udpFd C.jint, budgetMs C.jint) C.jstring {
+	profileStr, freeProfile := jstrIn(env, profile)
+	defer freeProfile()
+	raw, err := engine.Probe(profileStr, int(udpFd), int(budgetMs))
+	if err != nil {
+		return jstrOut(env, "ERR: "+err.Error())
+	}
+	return jstrOut(env, raw)
+}
+
+//export Java_com_lumen_network_core_GoEngine_nativeRotate
+func Java_com_lumen_network_core_GoEngine_nativeRotate(env unsafe.Pointer, cls C.jobject) C.jstring {
+	if engine.Rotate() {
+		return jstrOut(env, "")
+	}
+	return jstrOut(env, "没有正在运行的隧道")
 }
 
 //export Java_com_lumen_network_core_GoEngine_nativeRegister
@@ -125,5 +149,5 @@ func Java_com_lumen_network_core_GoEngine_nativeWgStartIO(env unsafe.Pointer, cl
 	return jstrOut(env, "")
 }
 
-// c-shared 必须有 main 包，但不会作为可执行程序运行。
-func main() {}
+// main 由 main.go 提供：jni.go 只在 android 目标下参与编译，
+// 这样 ubuntu CI 上的 `go vet ./...` 不会因为没有 jni.h 而失败。

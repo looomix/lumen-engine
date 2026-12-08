@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,106 +17,14 @@ import (
 
 const (
 	defaultMTU    = 1280
-	h3Port        = 443
-	h2Port        = 443
-	dialBudget    = 8 * time.Second
+	dialBudget    = 8 * time.Second  // 竞速（H3 首选 + H2 首选）的总预算
+	perEPBudget   = 3500 * time.Millisecond // 串行补位时单个入口的预算
 	backoff       = 1500 * time.Millisecond
-	triesPerEP    = 2
+	triesPerEP    = 0 // 串行补位不再对同一入口原地重试：直接换下一个端口/入口更有意义
+	maxSeqPerRound = 4
 	maxSoftErrors = 20 // 连续「软错误」上限：超过就认定隧道已坏，交给上层重连
 	headroom      = 1  // CONNECT-IP context ID 0 编成一个字节的 varint，出方向要留这个空位
 )
-
-// 入口地址：Cloudflare 的 MASQUE 门只有这几个固定入口，端口固定 443
-// （H3 = UDP/443，H2 = TCP/443），这是服务端策略，客户端无法改变。
-// 客户端能自由选择的是本地出口端口（交给内核随机分配）以及入口顺序（记住上次成功的）。
-// 以下地址已在真实网络下逐个拨测过（H3 两个都通，H2 只有 198.2 通；
-// 192.1 / 193.1 / 193.10 / 195.1 的 443 不是 MASQUE 门，握手直接失败）。
-var (
-	h3Ingress = []string{"162.159.198.1", "162.159.198.2"}
-	h2Ingress = []string{"162.159.198.2"}
-)
-
-// attempt 是一次拨号尝试：协议 + 入口。
-type attempt struct {
-	useH2 bool
-	addr  net.Addr
-}
-
-func (a attempt) label() string {
-	if a.useH2 {
-		return "h2 " + a.addr.String()
-	}
-	return "h3 " + a.addr.String()
-}
-
-func (a attempt) host() string {
-	switch v := a.addr.(type) {
-	case *net.UDPAddr:
-		return v.IP.String()
-	case *net.TCPAddr:
-		return v.IP.String()
-	}
-	return ""
-}
-
-// buildPlan 生成拨号顺序：上次成功的入口优先，其次是调用方指定/内置入口。
-// mode=auto 时 H3 排在 H2 前面（能走 UDP 时延迟更低），真正拨号时前两个候选会并行竞速。
-func buildPlan(mode, override, lastGood string) []attempt {
-	var out []attempt
-	seen := map[string]bool{}
-
-	add := func(useH2 bool, ip string) {
-		if ip == "" || net.ParseIP(ip) == nil {
-			return
-		}
-		port := h3Port
-		if useH2 {
-			port = h2Port
-		}
-		key := strconv.FormatBool(useH2) + "|" + ip
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		if useH2 {
-			out = append(out, attempt{useH2: true, addr: &net.TCPAddr{IP: net.ParseIP(ip), Port: port}})
-		} else {
-			out = append(out, attempt{useH2: false, addr: &net.UDPAddr{IP: net.ParseIP(ip), Port: port}})
-		}
-	}
-
-	withH2 := mode == "h2" || mode == "auto"
-	withH3 := mode == "h3" || mode == "auto"
-
-	// 上次成功的入口如果与当前协议匹配，优先放最前面
-	if lastGood != "" {
-		if withH3 {
-			add(false, lastGood)
-		}
-		if withH2 {
-			add(true, lastGood)
-		}
-	}
-	if override != "" {
-		if withH3 {
-			add(false, override)
-		}
-		if withH2 {
-			add(true, override)
-		}
-	}
-	if withH3 {
-		for _, ip := range h3Ingress {
-			add(false, ip)
-		}
-	}
-	if withH2 {
-		for _, ip := range h2Ingress {
-			add(true, ip)
-		}
-	}
-	return out
-}
 
 // session 持有一次连接的全部状态。同一时刻只允许一个实例。
 type session struct {
@@ -133,6 +39,19 @@ type session struct {
 	tcpFd  int
 	up     atomic.Int64
 	down   atomic.Int64
+
+	// strikes 记录本会话里每个入口连续失败的次数（>=2 排到最后）。
+	strikes map[string]int
+	// sniIdx 是 SNI 轮换游标：只在失败重试时推进，首拨永远用官方 SNI。
+	sniIdx atomic.Int32
+	// active 指向当前隧道，供「换入口」立即打断 pump。
+	active atomic.Pointer[masqueTunnel]
+	// rotate 置位后，下一次循环跳过当前入口。
+	rotate atomic.Bool
+	// lastEP 记住刚失败/刚用过的入口，供换入口时拉黑。
+	lastEP atomic.Value // string
+	// rankRaw 是启动前测速得到的排序串，重建 plan 时继续复用。
+	rankRaw string
 }
 
 var (
@@ -142,7 +61,7 @@ var (
 	lastGood atomic.Value // string
 )
 
-func Start(fd, mtu int, mode, profileJSON, override string, udpFd, tcpFd int) error {
+func Start(fd, mtu int, mode, profileJSON, override string, udpFd, tcpFd int, rank string) error {
 	if mode == "wg" {
 		return startWireGuard(fd, mtu, profileJSON, override)
 	}
@@ -166,15 +85,17 @@ func Start(fd, mtu int, mode, profileJSON, override string, udpFd, tcpFd int) er
 
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &session{
-		cancel: cancel,
-		done:   make(chan struct{}),
-		tun:    tun,
-		prof:   prof,
-		tls:    tlsCfg,
-		mode:   mode,
-		plan:   buildPlan(mode, override, lastGoodOf()),
-		udpFd:  udpFd,
-		tcpFd:  tcpFd,
+		cancel:  cancel,
+		done:    make(chan struct{}),
+		tun:     tun,
+		prof:    prof,
+		tls:     tlsCfg,
+		mode:    mode,
+		plan:    buildPlan(mode, override, lastGoodOf(), rank, map[string]int{}),
+		udpFd:   udpFd,
+		tcpFd:   tcpFd,
+		strikes: map[string]int{},
+		rankRaw: rank,
 	}
 
 	engMu.Lock()
@@ -225,6 +146,7 @@ func (e *session) run(ctx context.Context) {
 
 	var lastErr error
 	for ctx.Err() == nil {
+		started := time.Now()
 		a, tun, dcancel, err := e.dialBest(ctx)
 		if err != nil {
 			lastErr = err
@@ -234,8 +156,11 @@ func (e *session) run(ctx context.Context) {
 		tun.cleanup = append(tun.cleanup, dcancel)
 
 		setPhase(phaseConnected, a.label())
-		lastGood.Store(a.host())
-		logln("connected %s", a.label())
+		lastGood.Store(a.key())
+		e.lastEP.Store(a.key())
+		e.active.Store(tun)
+		delete(e.strikes, a.cacheKey())
+		logln("connected %s after %dms", a.label(), time.Since(started).Milliseconds())
 
 		err = e.pump(ctx, tun)
 		tun.close()
@@ -243,7 +168,17 @@ func (e *session) run(ctx context.Context) {
 			return
 		}
 		lastErr = err
+		e.active.Store(nil)
 		logln("tunnel lost %s: %v", a.label(), err)
+
+		// 连续失败自愈：同一入口在本会话里失败两次就不再抢第一顺位；
+		// 「换入口」按钮走同一条路径，只是立刻把当前入口推到队尾。
+		if e.rotate.Swap(false) {
+			e.strikes[a.cacheKey()] += 3
+		} else {
+			e.strikes[a.cacheKey()]++
+		}
+		e.plan = buildPlan(e.mode, "", lastGoodOf(), e.rankRaw, e.strikes)
 		setPhase(phaseConnecting, a.label())
 		if sleep(ctx, backoff) != nil {
 			return
@@ -270,9 +205,9 @@ type dialResult struct {
 
 // dialOnce 做一次带预算的拨号。成功时返回的 cancel 必须活到隧道结束：
 // 拨号 ctx 一旦被取消，已建立的 CONNECT-IP 流会被对端 RESET。
-func (e *session) dialOnce(ctx context.Context, a attempt) (*masqueTunnel, context.CancelFunc, error) {
+func (e *session) dialOnce(ctx context.Context, a attempt, budget time.Duration) (*masqueTunnel, context.CancelFunc, error) {
 	dctx, dcancel := context.WithCancel(ctx)
-	return e.dialOnceWith(dctx, dcancel, a)
+	return e.dialOnceWith(dctx, dcancel, a, budget)
 }
 
 // race 并行拨多个候选，返回第一个成功的。
@@ -288,7 +223,7 @@ func (e *session) race(ctx context.Context, cands []attempt) (attempt, *masqueTu
 		actx, acancel := context.WithCancel(ctx)
 		cancels[i] = acancel
 		go func(i int, a attempt, actx context.Context) {
-			tun, _, err := e.dialOnceWith(actx, acancel, a)
+			tun, _, err := e.dialOnceWith(actx, acancel, a, dialBudget)
 			ch <- dialResult{index: i, tun: tun, cancel: acancel, err: err}
 		}(i, a, actx)
 	}
@@ -326,11 +261,23 @@ func (e *session) race(ctx context.Context, cands []attempt) (attempt, *masqueTu
 }
 
 // dialOnceWith 与 dialOnce 相同，但把 cancel 的控制权交给调用方（竞速需要提前建 cancel）。
-func (e *session) dialOnceWith(ctx context.Context, cancel context.CancelFunc, a attempt) (*masqueTunnel, context.CancelFunc, error) {
-	timer := time.AfterFunc(dialBudget, cancel)
-	tun, err := dialMasque(ctx, e.tls, a.useH2, a.addr, e.udpFd, e.tcpFd)
+//
+// SNI 轮换只发生在「同一入口已经失败过」之后：首拨用官方 SNI，
+// 之后每次失败推进一格。这样既保留了最常见的可用组合，又能绕开
+// 针对单一 SNI 的限速/阻断，而不会一上来就把好组合换坏。
+func (e *session) dialOnceWith(ctx context.Context, cancel context.CancelFunc, a attempt, budget time.Duration) (*masqueTunnel, context.CancelFunc, error) {
+	if budget <= 0 {
+		budget = perEPBudget
+	}
+	sni := a.sni
+	if n := int(e.sniIdx.Load()); n > 0 {
+		sni = sniCandidates[n%len(sniCandidates)]
+	}
+	timer := time.AfterFunc(budget, cancel)
+	tun, err := dialMasque(ctx, e.tls, a, sni, e.udpFd, e.tcpFd)
 	timer.Stop()
 	if err != nil {
+		e.sniIdx.Add(1)
 		cancel()
 		return nil, nil, err
 	}
@@ -389,36 +336,39 @@ func labelsOf(cands []attempt) []string {
 }
 
 // dialSequential 按计划顺序试，跳过已经参加过竞速的入口。
+//
+// 每轮最多补位 maxSeqPerRound 个：入口池扩到几十个以后，「全试一遍」的
+// 最坏耗时不可接受。这一轮没成功就回到 run 的重连循环，由 strikes
+// 把失败过的入口推到队尾，下一轮自然换一批。
 func (e *session) dialSequential(ctx context.Context, raced []attempt) (attempt, *masqueTunnel, context.CancelFunc, error) {
 	seen := map[string]bool{}
 	for _, a := range raced {
-		seen[a.label()] = true
+		seen[a.cacheKey()] = true
 	}
 
 	var lastErr error
+	tried := 0
 	for _, a := range e.plan {
-		if seen[a.label()] {
+		if seen[a.cacheKey()] {
 			continue
 		}
-		tries := triesPerEP
-		if a.useH2 {
-			tries = 1
+		if tried >= maxSeqPerRound {
+			break
 		}
-		for try := 0; try < tries; try++ {
-			if ctx.Err() != nil {
-				return attempt{}, nil, nil, ctx.Err()
-			}
-			setPhase(phaseConnecting, a.label())
-			logln("dial %s", a.label())
-			tun, cancel, err := e.dialOnce(ctx, a)
-			if err != nil {
-				// 同一入口按计划重试（H3 两次、H2 一次）；仍失败再换下一个入口。
-				lastErr = err
-				logln("dial failed %s: %v", a.label(), err)
-				continue
-			}
-			return a, tun, cancel, nil
+		tried++
+		if ctx.Err() != nil {
+			return attempt{}, nil, nil, ctx.Err()
 		}
+		setPhase(phaseConnecting, a.label())
+		logln("dial %s", a.label())
+		tun, cancel, err := e.dialOnce(ctx, a, perEPBudget)
+		if err != nil {
+			lastErr = err
+			logln("dial failed %s: %v", a.label(), err)
+			e.strikes[a.cacheKey()]++
+			continue
+		}
+		return a, tun, cancel, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("所有入口均不可用")
@@ -554,8 +504,27 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// LastGood 返回上次成功连通的入口 IP，供 Kotlin 侧持久化后下次优先尝试。
+// LastGood 返回上次成功连通的入口（IP:端口），供 Kotlin 侧持久化后下次优先尝试。
 func LastGood() string { return lastGoodOf() }
+
+// Rotate 立即切换到下一个候选入口。
+//
+// 实现上不是「让上层重连」，而是关掉当前隧道：run 的 pump 会立刻返回错误，
+// 循环把刚用过的入口记一次失败、重建 plan，然后拨下一个。对界面来说
+// 只是「通道抖动了一下」，不需要重开 VpnService，也不会换 TUN。
+func Rotate() bool {
+	engMu.Lock()
+	e := current
+	engMu.Unlock()
+	if e == nil {
+		return false
+	}
+	e.rotate.Store(true)
+	if t := e.active.Load(); t != nil {
+		t.close()
+	}
+	return true
+}
 
 // Stats 返回本次会话累计的上行/下行字节数，供界面显示。
 func Stats() (int64, int64) {

@@ -21,7 +21,7 @@ extern const char *_GoStringPtr(_GoString_ s);
 /* Start of preamble from import "C" comments.  */
 
 
-#line 3 "jni.go"
+#line 5 "jni.go"
 
 #include <stdlib.h>
 #include <jni.h>
@@ -92,12 +92,18 @@ typedef struct { void *data; GoInt len; GoInt cap; } GoSlice;
 extern "C" {
 #endif
 
-extern jstring Java_com_lumen_network_core_GoEngine_nativeStart(void* env, jobject cls, jint fd, jint mtu, jstring mode, jstring profile, jstring override);
+extern jstring Java_com_lumen_network_core_GoEngine_nativeStart(void* env, jobject cls, jint fd, jint mtu, jstring mode, jstring profile, jint udpFd, jint tcpFd, jstring override, jstring rank);
 extern void Java_com_lumen_network_core_GoEngine_nativeStop(void* env, jobject cls);
 extern jstring Java_com_lumen_network_core_GoEngine_nativeState(void* env, jobject cls);
 extern jstring Java_com_lumen_network_core_GoEngine_nativeLogs(void* env, jobject cls);
+extern jstring Java_com_lumen_network_core_GoEngine_nativeStats(void* env, jobject cls);
 extern jstring Java_com_lumen_network_core_GoEngine_nativeLastGood(void* env, jobject cls);
+extern jstring Java_com_lumen_network_core_GoEngine_nativeProbe(void* env, jobject cls, jstring profile, jint udpFd, jint budgetMs);
+extern jstring Java_com_lumen_network_core_GoEngine_nativeRotate(void* env, jobject cls);
 extern jstring Java_com_lumen_network_core_GoEngine_nativeRegister(void* env, jobject cls);
+extern jstring Java_com_lumen_network_core_GoEngine_nativeKeyPair(void* env, jobject cls);
+extern jstring Java_com_lumen_network_core_GoEngine_nativeWgFds(void* env, jobject cls);
+extern jstring Java_com_lumen_network_core_GoEngine_nativeWgStartIO(void* env, jobject cls);
 
 #ifdef __cplusplus
 }

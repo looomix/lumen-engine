@@ -61,21 +61,16 @@ func TestLiveTunnel(t *testing.T) {
 	}
 
 	cases := []struct {
-		name    string
-		useH2   bool
-		ingress string
+		name string
+		a    attempt
 	}{
-		{"H3/UDP443", false, h3Ingress[0]},
-		{"H2/TCP443", true, h2Ingress[0]},
+		{"H3/UDP443", attempt{ip: ingressV4[0], port: 443, sni: connectSNI}},
+		{"H2/TCP443", attempt{useH2: true, ip: ingressV4[0], port: 443, sni: connectHost}},
 	}
 
 	for _, c := range cases {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		var ep net.Addr = &net.UDPAddr{IP: net.ParseIP(c.ingress), Port: h3Port}
-		if c.useH2 {
-			ep = &net.TCPAddr{IP: net.ParseIP(c.ingress), Port: h2Port}
-		}
-		tn, err := dialMasque(ctx, tlsCfg, c.useH2, ep, -1, -1)
+		tn, err := dialMasque(ctx, tlsCfg, c.a, c.a.sni, -1, -1)
 		if err != nil {
 			cancel()
 			t.Errorf("%s 建连失败: %v", c.name, err)
@@ -104,22 +99,18 @@ func TestLiveScan(t *testing.T) {
 		t.Fatalf("TLS 配置失败: %v", err)
 	}
 
-	for _, ip := range []string{"162.159.198.1", "162.159.198.2", "162.159.192.1", "162.159.193.1", "162.159.193.10", "162.159.195.1"} {
+	ips := []string{"162.159.198.1", "162.159.198.2", "162.159.199.1", "162.159.199.2"}
+	for _, ip := range ips {
 		for _, useH2 := range []bool{false, true} {
-			proto, port := "h3", h3Port
-			var ep net.Addr = &net.UDPAddr{IP: net.ParseIP(ip), Port: port}
-			if useH2 {
-				proto, port = "h2", h2Port
-				ep = &net.TCPAddr{IP: net.ParseIP(ip), Port: port}
-			}
+			a := attempt{useH2: useH2, ip: ip, port: 443, sni: sniFor(useH2)}
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			tn, err := dialMasque(ctx, tlsCfg, useH2, ep, -1, -1)
+			tn, err := dialMasque(ctx, tlsCfg, a, a.sni, -1, -1)
 			cancel()
 			if err != nil {
-				t.Logf("%-16s %s 失败: %v", ip, proto, err)
+				t.Logf("%-16s %s 失败: %v", ip, protoName(a), err)
 				continue
 			}
-			t.Logf("%-16s %s 建连成功", ip, proto)
+			t.Logf("%-16s %s 建连成功", ip, protoName(a))
 			tn.close()
 		}
 	}
