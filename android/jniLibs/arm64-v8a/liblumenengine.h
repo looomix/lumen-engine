@@ -109,7 +109,7 @@ extern jstring Java_com_lumen_network_core_GoEngine_nativeState(void* env, jobje
 extern jstring Java_com_lumen_network_core_GoEngine_nativeLogs(void* env, jobject cls);
 extern jstring Java_com_lumen_network_core_GoEngine_nativeStats(void* env, jobject cls);
 extern jstring Java_com_lumen_network_core_GoEngine_nativeLastGood(void* env, jobject cls);
-extern jstring Java_com_lumen_network_core_GoEngine_nativeProbe(void* env, jobject cls, jstring profile, jint udpFd, jint budgetMs);
+extern jstring Java_com_lumen_network_core_GoEngine_nativeProbe(void* env, jobject cls, jstring profile, jint udpFd, jint tcpFd, jint budgetMs, jstring mode);
 extern jstring Java_com_lumen_network_core_GoEngine_nativeRotate(void* env, jobject cls);
 extern jstring Java_com_lumen_network_core_GoEngine_nativeRegister(void* env, jobject cls);
 extern jstring Java_com_lumen_network_core_GoEngine_nativeKeyPair(void* env, jobject cls);

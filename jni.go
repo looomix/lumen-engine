@@ -34,13 +34,17 @@ import (
 /*
 JNI 接口面很小，全部是同步调用，不做任何 Java 回调：
 
-  nativeStart(tunFd, mtu, mode, profileJson, udpFd, tcpFd, override) -> "" 表示已启动，否则是错误原因
+  nativeStart(tunFd, mtu, mode, profileJson, udpFd, tcpFd, override, rank) -> "" 表示已启动，否则是错误原因
   nativeStop()      -> 关闭当前隧道
-  nativeState()     -> "phase|info"
+  nativeState()     -> {"phase":"connected","code":2,"info":"..."}
   nativeLogs()      -> 自上次拉取以来的日志
   nativeStats()     -> "up|down" 字节数
+  nativeProbe(profileJson, udpFd, tcpFd, budgetMs, mode) -> 测速 JSON（rank / mtu / results）
+  nativeRotate()    -> "" 表示已打断当前隧道，否则是错误原因
   nativeRegister()  -> 新档案 JSON，失败返回 "ERR: ..."
-  nativeLastGood()  -> 上次成功的入口 IP
+  nativeKeyPair()   -> base64 私钥/公钥对，失败返回 "ERR: ..."
+  nativeWgFds()     -> "fd4|fd6"，供 VpnService.protect()
+  nativeLastGood()  -> 上次成功的入口 IP:端口
 
 udpFd / tcpFd 必须是应用侧已经 protect 过的 socket（-1 表示没有）：
 Android 的 VpnService 会接管全部流量，隧道自己的 socket 必须先 protect，
@@ -109,10 +113,12 @@ func Java_com_lumen_network_core_GoEngine_nativeLastGood(env unsafe.Pointer, cls
 
 //export Java_com_lumen_network_core_GoEngine_nativeProbe
 func Java_com_lumen_network_core_GoEngine_nativeProbe(env unsafe.Pointer, cls C.jobject,
-	profile C.jstring, udpFd C.jint, budgetMs C.jint) C.jstring {
+	profile C.jstring, udpFd C.jint, tcpFd C.jint, budgetMs C.jint, mode C.jstring) C.jstring {
 	profileStr, freeProfile := jstrIn(env, profile)
 	defer freeProfile()
-	raw, err := engine.Probe(profileStr, int(udpFd), int(budgetMs))
+	modeStr, freeMode := jstrIn(env, mode)
+	defer freeMode()
+	raw, err := engine.Probe(profileStr, int(udpFd), int(tcpFd), int(budgetMs), modeStr)
 	if err != nil {
 		return jstrOut(env, "ERR: "+err.Error())
 	}

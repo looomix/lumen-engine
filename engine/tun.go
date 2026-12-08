@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"os"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -22,7 +23,7 @@ type tunDevice struct {
 	fd     int
 	mtu    int
 	closer chan struct{}
-	closed bool
+	once   sync.Once
 }
 
 func openTunDevice(fd int, mtu int) (*tunDevice, error) {
@@ -107,12 +108,12 @@ func (t *tunDevice) isClosed() bool {
 }
 
 func (t *tunDevice) close() {
-	if t.closed {
-		return
-	}
-	t.closed = true
-	close(t.closer)
-	_ = unix.Close(t.fd)
+	t.once.Do(func() {
+		close(t.closer)
+		// 必须用 os.File.Close 而不是 unix.Close：os.File 还持有这个 fd，
+		// 绕过它会让 finalizer 之后重复关闭同一个（可能已被复用的）fd。
+		_ = t.f.Close()
+	})
 }
 
 func retryable(err error) bool {

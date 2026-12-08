@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -46,8 +45,6 @@ type masqueTunnel struct {
 	ip      *connectip.Conn
 	closeMu sync.Once
 	cleanup []func()
-	peer    net.Addr
-	viaH2   bool
 }
 
 func (t *masqueTunnel) close() {
@@ -142,13 +139,13 @@ func h3Config() *quic.Config {
 		KeepAlivePeriod: 15 * time.Second,
 		// 加大 Initial 包与流/连接接收窗口：默认值在 200ms RTT 下会把
 		// 单流吞吐压到 ~20Mbps，隧道里再套 TCP 就更明显。
-		InitialPacketSize:               1350,
-		InitialStreamReceiveWindow:      2 << 20,
-		MaxStreamReceiveWindow:          8 << 20,
-		InitialConnectionReceiveWindow:  8 << 20,
-		MaxConnectionReceiveWindow:      16 << 20,
-		HandshakeIdleTimeout:            5 * time.Second,
-		MaxIdleTimeout:                  30 * time.Second,
+		InitialPacketSize:              1350,
+		InitialStreamReceiveWindow:     2 << 20,
+		MaxStreamReceiveWindow:         8 << 20,
+		InitialConnectionReceiveWindow: 8 << 20,
+		MaxConnectionReceiveWindow:     16 << 20,
+		HandshakeIdleTimeout:           5 * time.Second,
+		MaxIdleTimeout:                 30 * time.Second,
 		// BBR：见 third_party/quic-go 里的 bbr_sender.go。默认 quic-go 只有 Cubic，
 		// 在国际链路的随机丢包下会反复缩窗。
 		CongestionControl: "bbr",
@@ -200,8 +197,7 @@ func dialH3(ctx context.Context, parent *tls.Config, ep *net.UDPAddr, sni string
 	}
 
 	return &masqueTunnel{
-		ip:   ipConn,
-		peer: ep,
+		ip: ipConn,
 		cleanup: []func(){
 			func() { _ = tr.Close() },
 			func() { _ = conn.CloseWithError(0, "closed") },
@@ -223,7 +219,7 @@ func dialH2(ctx context.Context, parent *tls.Config, ep *net.TCPAddr, sni string
 	var raw net.Conn
 	var err error
 	if tcpFd >= 0 {
-		raw, err = connectTCPFd(tcpFd, ep, dialBudget)
+		raw, err = connectTCPFd(ctx, tcpFd, ep, dialBudget)
 		if err != nil {
 			return nil, fmt.Errorf("connect tcp fd %d -> %s: %v", tcpFd, ep, err)
 		}
@@ -275,9 +271,7 @@ func dialH2(ctx context.Context, parent *tls.Config, ep *net.TCPAddr, sni string
 	}
 
 	return &masqueTunnel{
-		ip:    ipConn,
-		peer:  ep,
-		viaH2: true,
+		ip: ipConn,
 		cleanup: []func(){
 			func() {
 				connMu.Lock()
@@ -293,7 +287,16 @@ func dialH2(ctx context.Context, parent *tls.Config, ep *net.TCPAddr, sni string
 //
 // 这样 H2 可以切到任意入口/端口，而 socket 仍然由 VpnService.protect() 保护：
 // 保护动作必须发生在 connect 之前，交给 Kotlin 做；连接目标由引擎决定。
-func connectTCPFd(fd int, ep *net.TCPAddr, budget time.Duration) (net.Conn, error) {
+func connectTCPFd(ctx context.Context, fd int, ep *net.TCPAddr, budget time.Duration) (net.Conn, error) {
+	if d, ok := ctx.Deadline(); ok {
+		if left := time.Until(d); left < budget {
+			budget = left
+		}
+	}
+	if budget <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+
 	d, err := unix.Dup(fd)
 	if err != nil {
 		return nil, err
@@ -325,6 +328,10 @@ func connectTCPFd(fd int, ep *net.TCPAddr, budget time.Duration) (net.Conn, erro
 
 	deadline := time.Now().Add(budget)
 	for {
+		if err := ctx.Err(); err != nil {
+			_ = unix.Close(d)
+			return nil, err
+		}
 		fds := []unix.PollFd{{Fd: int32(d), Events: unix.POLLOUT}}
 		_, perr := unix.Poll(fds, 50)
 		if perr != nil && !errors.Is(perr, unix.EINTR) {
@@ -356,14 +363,4 @@ func connectTCPFd(fd int, ep *net.TCPAddr, budget time.Duration) (net.Conn, erro
 		return nil, ferr
 	}
 	return c, nil
-}
-
-// retryableH3 只重试「后端主动按协议违约断开」这一类抖动，其他错误立即上报。
-func retryableH3(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "PROTOCOL_VIOLATION") ||
-		strings.Contains(msg, "failed to read response")
 }

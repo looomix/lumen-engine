@@ -124,7 +124,7 @@ func (p *Profile) newTLSConfig() (*tls.Config, error) {
 		InsecureSkipVerify: true,
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			if len(raw) == 0 {
-				return nil
+				return errors.New("入口未提供证书，拒绝连接")
 			}
 			c, err := x509.ParseCertificate(raw[0])
 			if err != nil {
@@ -269,7 +269,7 @@ func register() (*Profile, error) {
 	if p.AddrV4 == "" && p.AddrV6 == "" {
 		return nil, errors.New("登记响应缺少设备地址")
 	}
-	logln("register ok: device=%s v4=%s v6=%s", p.DeviceID, p.AddrV4, p.AddrV6)
+	logln("register ok: v4=%s v6=%s", p.AddrV4, p.AddrV6)
 	return p, nil
 }
 

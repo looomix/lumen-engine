@@ -8,7 +8,6 @@ package engine
 // 现在整个 App 只有 liblumenengine 一套运行时，三种通道共用一个进程。
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -301,8 +300,10 @@ func (s *wgSession) run() {
 			connected = true
 			break
 		}
-		if sleep(context.Background(), 250*time.Millisecond) != nil {
+		select {
+		case <-s.quit:
 			return
+		case <-time.After(250 * time.Millisecond):
 		}
 	}
 	if !connected {

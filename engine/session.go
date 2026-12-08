@@ -16,14 +16,13 @@ import (
 )
 
 const (
-	defaultMTU    = 1280
-	dialBudget    = 8 * time.Second  // 竞速（H3 首选 + H2 首选）的总预算
-	perEPBudget   = 3500 * time.Millisecond // 串行补位时单个入口的预算
-	backoff       = 1500 * time.Millisecond
-	triesPerEP    = 0 // 串行补位不再对同一入口原地重试：直接换下一个端口/入口更有意义
+	defaultMTU     = 1280
+	dialBudget     = 8 * time.Second         // 竞速（H3 首选 + H2 首选）的总预算
+	perEPBudget    = 3500 * time.Millisecond // 串行补位时单个入口的预算
+	backoff        = 1500 * time.Millisecond
 	maxSeqPerRound = 4
-	maxSoftErrors = 20 // 连续「软错误」上限：超过就认定隧道已坏，交给上层重连
-	headroom      = 1  // CONNECT-IP context ID 0 编成一个字节的 varint，出方向要留这个空位
+	maxSoftErrors  = 20 // 连续「软错误」上限：超过就认定隧道已坏，交给上层重连
+	headroom       = 1  // CONNECT-IP context ID 0 编成一个字节的 varint，出方向要留这个空位
 )
 
 // session 持有一次连接的全部状态。同一时刻只允许一个实例。
@@ -62,6 +61,11 @@ var (
 )
 
 func Start(fd, mtu int, mode, profileJSON, override string, udpFd, tcpFd int, rank string) error {
+	switch mode {
+	case "wg", "auto", "h3", "h2":
+	default:
+		return fmt.Errorf("未知连接模式: %q", mode)
+	}
 	if mode == "wg" {
 		return startWireGuard(fd, mtu, profileJSON, override)
 	}
@@ -280,6 +284,13 @@ func (e *session) dialOnceWith(ctx context.Context, cancel context.CancelFunc, a
 		e.sniIdx.Add(1)
 		cancel()
 		return nil, nil, err
+	}
+	// 预算到点与握手成功可能同时发生：ctx 已取消说明这条隧道不该被采用，
+	// 否则会把一条「出生即死」的连接交给 pump。
+	if ctx.Err() != nil {
+		tun.close()
+		cancel()
+		return nil, nil, ctx.Err()
 	}
 	return tun, cancel, nil
 }

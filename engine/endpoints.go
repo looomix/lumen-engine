@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -40,9 +39,10 @@ var (
 		"zt-masque.cloudflareclient.com",
 	}
 
-	// 每个会话最多带多少个候选，防止 plan 无限膨胀（56 个全上会让失败路径变长）。
-	maxH3Candidates = 24
-	maxH2Candidates = 12
+	// 每个会话最多带多少个候选。按 8 个入口（v4 四个 + v6 四个）完整展开，
+	// 不再截断成「只有前两个 IP」——串行补位每轮只试 4 个，长计划不会拖慢连接。
+	maxH3Candidates = 56 // 8 入口 × 7 端口
+	maxH2Candidates = 48 // 8 入口 × 6 端口
 )
 
 // endpoint 是 plan 里的一个候选：协议 + IP + 端口 + 该次尝试使用的 SNI。
@@ -72,12 +72,10 @@ func (a attempt) label() string {
 	return proto + " " + a.key()
 }
 
-// key 是「协议|IP|端口」，用于缓存、拉黑、去重。
+// key 是「IP:端口」（IPv6 带方括号），用于上报与持久化。
 func (a attempt) key() string {
 	return net.JoinHostPort(a.ip, strconv.Itoa(a.port))
 }
-
-func (a attempt) host() string { return a.ip }
 
 func (a attempt) cacheKey() string {
 	proto := "h3"
@@ -288,7 +286,14 @@ func buildPlan(mode, override, lastGood, rank string, strikes map[string]int) []
 	}
 	// 3. 测速结果（按延迟升序）
 	for _, r := range parseRank(rank) {
-		useH2 := strings.EqualFold(r.Proto, "h2")
+		if net.ParseIP(r.IP) == nil || r.Port < 1 || r.Port > 65535 {
+			continue
+		}
+		proto := strings.ToLower(strings.TrimSpace(r.Proto))
+		if proto != "h3" && proto != "h2" {
+			continue
+		}
+		useH2 := proto == "h2"
 		if useH2 && !withH2 || !useH2 && !withH3 {
 			continue
 		}
@@ -343,7 +348,7 @@ type probeResult struct {
 // 在当前网络下是活的」，延迟则用来排序。单次预算 700ms，整体预算由调用方给。
 // 同一个受保护的 UDP socket 顺序复用，避免并发读同一个 fd 导致回包被别的
 // 探测协程吃掉。
-func Probe(profileJSON string, udpFd int, budgetMs int) (string, error) {
+func Probe(profileJSON string, udpFd, tcpFd int, budgetMs int, mode string) (string, error) {
 	prof, err := parseProfile(profileJSON)
 	if err != nil {
 		return "", err
@@ -356,42 +361,71 @@ func Probe(profileJSON string, udpFd int, budgetMs int) (string, error) {
 		budgetMs = 3000
 	}
 
-	cands := candidateAttempts("auto")
-	// 只探前面一小段：探测是「给排序提供证据」，不是把 56 个全扫一遍。
+	cands := candidateAttempts(mode)
+	// 只探前面一小段：探测是「给排序提供证据」，不是把几十个全扫一遍。
+	// 但必须给 H2 留位置——只探 H3 会让「UDP 被封、只能走 TCP」的网络
+	// 拿到一份没有 H2 的排序，白白丢掉最可用的那几条入口。
 	const maxProbe = 8
-	if len(cands) > maxProbe {
-		cands = cands[:maxProbe]
+	hasH3, hasH2 := false, false
+	for _, a := range cands {
+		if a.useH2 {
+			hasH2 = true
+		} else {
+			hasH3 = true
+		}
 	}
+	h3Cap, h2Cap := 6, 2
+	if !hasH3 {
+		h3Cap, h2Cap = 0, maxProbe
+	} else if !hasH2 {
+		h3Cap, h2Cap = maxProbe, 0
+	}
+	var probeH3, probeH2 []attempt
+	for _, a := range cands {
+		if len(probeH3)+len(probeH2) >= maxProbe {
+			break
+		}
+		if a.useH2 {
+			if len(probeH2) < h2Cap {
+				probeH2 = append(probeH2, a)
+			}
+		} else if len(probeH3) < h3Cap {
+			probeH3 = append(probeH3, a)
+		}
+	}
+	sampled := make([]attempt, 0, maxProbe)
+	for i := 0; i < len(probeH3) || i < len(probeH2); i++ {
+		if i < len(probeH3) {
+			sampled = append(sampled, probeH3[i])
+		}
+		if i < len(probeH2) {
+			sampled = append(sampled, probeH2[i])
+		}
+	}
+	cands = sampled
 
 	deadline := time.Now().Add(time.Duration(budgetMs) * time.Millisecond)
-	var (
-		mu      sync.Mutex
-		results []probeResult
-		mtu     int
-	)
+	var results []probeResult
+	var mtu int
 	for _, a := range cands {
 		remain := time.Until(deadline)
 		if remain <= 0 {
 			break
 		}
-		one := time.Duration(700) * time.Millisecond
+		one := 700 * time.Millisecond
 		if remain < one {
 			one = remain
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), one)
 		start := time.Now()
-		ok, probedMTU := probeOne(ctx, tlsCfg, a, udpFd, one)
-		cancel()
+		ok, probedMTU := probeOne(tlsCfg, a, udpFd, tcpFd, one)
 		elapsed := int(time.Since(start).Milliseconds())
 		if ok && mtu == 0 {
 			mtu = probedMTU
 		}
-		mu.Lock()
 		results = append(results, probeResult{
 			Proto: protoName(a), IP: a.ip, Port: a.port,
 			LatencyMs: elapsed, OK: ok, MTU: probedMTU,
 		})
-		mu.Unlock()
 	}
 
 	sort.Slice(results, func(i, j int) bool {
@@ -409,9 +443,9 @@ func Probe(profileJSON string, udpFd int, budgetMs int) (string, error) {
 		}
 	}
 	payload := map[string]any{
-		"mtu":      mtu,
-		"rank":     strings.Join(lines, "\n"),
-		"results":  results,
+		"mtu":       mtu,
+		"rank":      strings.Join(lines, "\n"),
+		"results":   results,
 		"probed_at": time.Now().Unix(),
 	}
 	b, err := json.Marshal(payload)
@@ -430,10 +464,31 @@ func protoName(a attempt) string {
 
 // probeOne 对单个入口做一次完整握手（含 CONNECT-IP 之前的部分）。
 // quic-go 的 Dial 返回时 1-RTT 密钥已就绪，握手成功即可认为入口可用。
-func probeOne(ctx context.Context, tlsCfg *tls.Config, a attempt, udpFd int, budget time.Duration) (bool, int) {
+//
+// MTU 逐档试：每一档都有独立预算，否则第一档用掉整个 ctx 之后，后面两档
+// 会立刻被同一个已到期的 ctx 判死，永远测不出 1350/1280 是否可用。
+func probeOne(tlsCfg *tls.Config, a attempt, udpFd, tcpFd int, budget time.Duration) (bool, int) {
+	if a.useH2 {
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		defer cancel()
+		if probeTCP(ctx, tlsCfg, a, tcpFd, budget) {
+			// TCP 不受 UDP 路径 MTU 限制，给 TUN 用 1360 即可。
+			return true, 1360
+		}
+		return false, 0
+	}
 	// 先用 1400 的 Initial 探路径 MTU：握手能过，说明这条路径至少能承载 1400 的 UDP。
-	for _, size := range []int{1400, 1350, 1280} {
-		ok := probeAt(ctx, tlsCfg, a, udpFd, size, budget)
+	// 预算按 50/30/20 分给三档：第一档最可能成功，也最需要完整的一次 RTT。
+	sizes := []int{1400, 1350, 1280}
+	shares := []float64{0.5, 0.3, 0.2}
+	for i, size := range sizes {
+		per := time.Duration(float64(budget) * shares[i])
+		if per < 120*time.Millisecond {
+			per = 120 * time.Millisecond
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), per)
+		ok := probeAt(ctx, tlsCfg, a, udpFd, size)
+		cancel()
 		if ok {
 			return true, size - 40 // 去掉 UDP/IP/QUIC 头，得到可给 TUN 用的内层 MTU
 		}
@@ -441,10 +496,7 @@ func probeOne(ctx context.Context, tlsCfg *tls.Config, a attempt, udpFd int, bud
 	return false, 0
 }
 
-func probeAt(ctx context.Context, tlsCfg *tls.Config, a attempt, udpFd int, packetSize int, budget time.Duration) bool {
-	if a.useH2 {
-		return probeTCP(ctx, tlsCfg, a, budget)
-	}
+func probeAt(ctx context.Context, tlsCfg *tls.Config, a attempt, udpFd int, packetSize int) bool {
 	pc, closePC, err := udpPacketConn(udpFd)
 	if err != nil {
 		return false
@@ -453,8 +505,18 @@ func probeAt(ctx context.Context, tlsCfg *tls.Config, a attempt, udpFd int, pack
 	tuneUDP(pc)
 
 	qtr := &quic.Transport{Conn: pc, ConnectionIDLength: 20}
+	defer qtr.Close()
+	// 别把握手超时写死成 300ms：跨境链路的 RTT 经常 300ms+，
+	// 那样探测会失败，但真正的拨号却能成功，排序结果就成了噪声。
+	hsTimeout := 700 * time.Millisecond
+	if d, ok := ctx.Deadline(); ok {
+		hsTimeout = time.Until(d)
+	}
+	if hsTimeout <= 0 {
+		return false
+	}
 	cfg := &quic.Config{
-		HandshakeIdleTimeout: budget,
+		HandshakeIdleTimeout: hsTimeout,
 		InitialPacketSize:    uint16(packetSize),
 		KeepAlivePeriod:      0,
 	}
@@ -466,19 +528,27 @@ func probeAt(ctx context.Context, tlsCfg *tls.Config, a attempt, udpFd int, pack
 	return true
 }
 
-func probeTCP(ctx context.Context, tlsCfg *tls.Config, a attempt, budget time.Duration) bool {
-	d := &net.Dialer{Timeout: budget}
-	c, err := d.DialContext(ctx, "tcp", a.addr().String())
+func probeTCP(ctx context.Context, tlsCfg *tls.Config, a attempt, tcpFd int, budget time.Duration) bool {
+	if tcpFd <= 0 {
+		return false
+	}
+	// 必须复用 VpnService.protect() 过的 TCP fd：TUN 起来之后（重连场景），
+	// 直接用 net.Dialer 新建的 socket 会被自己的 TUN 抓走，探测必然失败。
+	tcpAddr, ok := a.addr().(*net.TCPAddr)
+	if !ok {
+		return false
+	}
+	raw, err := connectTCPFd(ctx, tcpFd, tcpAddr, budget)
 	if err != nil {
 		return false
 	}
-	defer c.Close()
+	defer raw.Close()
 	cfg := tlsCfg.Clone()
 	cfg.NextProtos = []string{"h2"}
 	if a.sni != "" {
 		cfg.ServerName = a.sni
 	}
-	tc := tls.Client(c, cfg)
+	tc := tls.Client(raw, cfg)
 	if err := tc.HandshakeContext(ctx); err != nil {
 		return false
 	}
