@@ -167,6 +167,23 @@ func parseEndpoint(raw string) (ip string, port int, ok bool) {
 	if raw == "" {
 		return "", 0, false
 	}
+	// IPv6 必须写成 [addr]:port。裸 IPv6 里冒号太多，"::1:443" 既能当地址
+	// 也能当「地址+端口」，两种解释都合法，直接拒绝比猜更安全。
+	// 内部 key() 用 net.JoinHostPort 生成，永远是带方括号的形式。
+	if strings.HasPrefix(raw, "[") {
+		h, p, err := net.SplitHostPort(raw)
+		if err != nil {
+			return "", 0, false
+		}
+		pi, perr := strconv.Atoi(p)
+		if perr != nil || net.ParseIP(h) == nil {
+			return "", 0, false
+		}
+		return h, pi, true
+	}
+	if strings.Count(raw, ":") > 1 {
+		return "", 0, false
+	}
 	if h, p, err := net.SplitHostPort(raw); err == nil {
 		pi, perr := strconv.Atoi(p)
 		if perr != nil || net.ParseIP(h) == nil {
