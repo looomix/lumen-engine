@@ -18,14 +18,14 @@ import (
 )
 
 const (
-	defaultMTU = 1280
-	h3Port     = 443
-	h2Port     = 443
-	dialBudget = 10 * time.Second
-	backoff    = 1500 * time.Millisecond
-	triesPerEP = 2
+	defaultMTU    = 1280
+	h3Port        = 443
+	h2Port        = 443
+	dialBudget    = 8 * time.Second
+	backoff       = 1500 * time.Millisecond
+	triesPerEP    = 2
 	maxSoftErrors = 20 // 连续「软错误」上限：超过就认定隧道已坏，交给上层重连
-	headroom   = 1 // CONNECT-IP context ID 0 编成一个字节的 varint，出方向要留这个空位
+	headroom      = 1  // CONNECT-IP context ID 0 编成一个字节的 varint，出方向要留这个空位
 )
 
 // 入口地址：Cloudflare 的 MASQUE 门只有这几个固定入口，端口固定 443
@@ -61,8 +61,8 @@ func (a attempt) host() string {
 	return ""
 }
 
-// buildPlan 生成拨号顺序：上次成功的入口优先，其次是调用方指定/内置入口；
-// mode 为 auto 时先把 H3 全部试完，再回退 H2（同一条 TUN 内完成，不触碰 VpnService）。
+// buildPlan 生成拨号顺序：上次成功的入口优先，其次是调用方指定/内置入口。
+// mode=auto 时 H3 排在 H2 前面（能走 UDP 时延迟更低），真正拨号时前两个候选会并行竞速。
 func buildPlan(mode, override, lastGood string) []attempt {
 	var out []attempt
 	seen := map[string]bool{}
@@ -212,58 +212,37 @@ func (e *session) stop() {
 	setPhase(phaseIdle, "")
 }
 
+// run 的主循环只有一件事：拿到一条能用的隧道，泵数据，断了就重新拨。
+//
+// 拨号本身交给 dialBest：H3 与 H2 各取最靠前的入口并行竞速，
+// 谁先出首包用谁——这让「封 UDP 的网络」不用先等 H3 全部超时（原来最坏 30 秒）。
 func (e *session) run(ctx context.Context) {
 	defer close(e.done)
 
 	var lastErr error
-	for _, a := range e.plan {
+	for ctx.Err() == nil {
+		a, tun, dcancel, err := e.dialBest(ctx)
+		if err != nil {
+			lastErr = err
+			break
+		}
+		// 隧道关闭时再取消这个 ctx：CONNECT-IP 的流依赖它活着。
+		tun.cleanup = append(tun.cleanup, dcancel)
+
+		setPhase(phaseConnected, a.label())
+		lastGood.Store(a.host())
+		logln("connected %s", a.label())
+
+		err = e.pump(ctx, tun)
+		tun.close()
 		if ctx.Err() != nil {
 			return
 		}
-		// H2 的 TCP transport 一旦建过隧道就作废（重试复用只会拿到对端的残包），
-		// 所以 H2 每次只给一次机会，重建 socket 交给上层。
-		tries := triesPerEP
-		if a.useH2 {
-			tries = 1
-		}
-		for try := 0; try < tries; try++ {
-			if ctx.Err() != nil {
-				return
-			}
-			setPhase(phaseConnecting, a.label())
-			logln("dial %s", a.label())
-
-			// 拨号用的 context 必须活到隧道结束：CONNECT-IP 的请求 ctx 一旦被取消，
-			// 已建立的流会被对端 RESET，表现为「刚连上就 context canceled」。
-			// 因此这里用「超时只用来掐拨号」的做法：定时器到点取消，拨成功后把取消权交给隧道。
-			dctx, dcancel := context.WithCancel(ctx)
-			timer := time.AfterFunc(dialBudget, dcancel)
-			tun, err := dialMasque(dctx, e.tls, a.useH2, a.addr, e.udpFd, e.tcpFd)
-			timer.Stop()
-			if err != nil {
-				dcancel()
-				lastErr = err
-				logln("dial failed %s: %v", a.label(), err)
-				break // 该入口不通，换下一个
-			}
-			// 隧道关闭时再取消这个 ctx：CONNECT-IP 的流依赖它活着。
-			tun.cleanup = append(tun.cleanup, dcancel)
-
-			setPhase(phaseConnected, a.label())
-			lastGood.Store(a.host())
-			logln("connected %s", a.label())
-
-			err = e.pump(ctx, tun)
-			tun.close()
-			if ctx.Err() != nil {
-				return
-			}
-			lastErr = err
-			logln("tunnel lost %s: %v", a.label(), err)
-			setPhase(phaseConnecting, a.label())
-			if sleep(ctx, backoff) != nil {
-				return
-			}
+		lastErr = err
+		logln("tunnel lost %s: %v", a.label(), err)
+		setPhase(phaseConnecting, a.label())
+		if sleep(ctx, backoff) != nil {
+			return
 		}
 	}
 
@@ -276,6 +255,171 @@ func (e *session) run(ctx context.Context) {
 	}
 	setPhase(phaseError, msg)
 	logln("session failed: %s", msg)
+}
+
+type dialResult struct {
+	index  int
+	tun    *masqueTunnel
+	cancel context.CancelFunc
+	err    error
+}
+
+// dialOnce 做一次带预算的拨号。成功时返回的 cancel 必须活到隧道结束：
+// 拨号 ctx 一旦被取消，已建立的 CONNECT-IP 流会被对端 RESET。
+func (e *session) dialOnce(ctx context.Context, a attempt) (*masqueTunnel, context.CancelFunc, error) {
+	dctx, dcancel := context.WithCancel(ctx)
+	return e.dialOnceWith(dctx, dcancel, a)
+}
+
+// race 并行拨多个候选，返回第一个成功的。
+//
+// 关键点：每个候选先建自己的 cancel，再起 goroutine——否则输的那一方
+// 还在拨号时拿不到取消句柄，隧道连上后旧握手仍在后台跑。
+// 赢家的 cancel 交给隧道生命周期，其余立即取消，并把它们的半成品关掉。
+func (e *session) race(ctx context.Context, cands []attempt) (attempt, *masqueTunnel, context.CancelFunc, error) {
+	ch := make(chan dialResult, len(cands))
+	cancels := make([]context.CancelFunc, len(cands))
+
+	for i, a := range cands {
+		actx, acancel := context.WithCancel(ctx)
+		cancels[i] = acancel
+		go func(i int, a attempt, actx context.Context) {
+			tun, _, err := e.dialOnceWith(actx, acancel, a)
+			ch <- dialResult{index: i, tun: tun, cancel: acancel, err: err}
+		}(i, a, actx)
+	}
+
+	var lastErr error
+	for got := 0; got < len(cands); got++ {
+		r := <-ch
+		if r.err == nil {
+			winner := cands[r.index]
+			for j, c := range cancels {
+				if j != r.index && c != nil {
+					c()
+				}
+			}
+			// 取消后其余候选会陆续返回；成功的那一半必须关掉，否则 socket 泄漏。
+			go func(remaining int) {
+				deadline := time.After(2 * time.Second)
+				for i := 0; i < remaining; i++ {
+					select {
+					case r2 := <-ch:
+						if r2.tun != nil {
+							r2.tun.close()
+						}
+					case <-deadline:
+						return
+					}
+				}
+			}(len(cands) - got - 1)
+			return winner, r.tun, r.cancel, nil
+		}
+		lastErr = r.err
+		// 输掉的（以及失败的）候选：失败路径已经在 dialOnceWith 里取消并清理。
+	}
+	return attempt{}, nil, nil, lastErr
+}
+
+// dialOnceWith 与 dialOnce 相同，但把 cancel 的控制权交给调用方（竞速需要提前建 cancel）。
+func (e *session) dialOnceWith(ctx context.Context, cancel context.CancelFunc, a attempt) (*masqueTunnel, context.CancelFunc, error) {
+	timer := time.AfterFunc(dialBudget, cancel)
+	tun, err := dialMasque(ctx, e.tls, a.useH2, a.addr, e.udpFd, e.tcpFd)
+	timer.Stop()
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	return tun, cancel, nil
+}
+
+// dialBest：先让 H3 首选与 H2 首选项竞速，两者都不通才按计划串行试剩下的。
+// 串行部分保留每个入口的重试次数（H2 只给一次，复用 socket 只会拿到对端残包）。
+func (e *session) dialBest(ctx context.Context) (attempt, *masqueTunnel, context.CancelFunc, error) {
+	var firstH3, firstH2 *attempt
+	for i := range e.plan {
+		a := e.plan[i]
+		if a.useH2 {
+			if firstH2 == nil {
+				c := a
+				firstH2 = &c
+			}
+		} else if firstH3 == nil {
+			c := a
+			firstH3 = &c
+		}
+	}
+
+	var cands []attempt
+	if firstH3 != nil {
+		cands = append(cands, *firstH3)
+	}
+	if firstH2 != nil {
+		cands = append(cands, *firstH2)
+	}
+	if len(cands) > 0 {
+		setPhase(phaseConnecting, "竞速 "+cands[0].label())
+		logln("race: %s", strings.Join(labelsOf(cands), " / "))
+		a, tun, cancel, err := e.race(ctx, cands)
+		if err == nil {
+			return a, tun, cancel, nil
+		}
+		logln("race failed: %v", err)
+		// 竞速全灭后按计划串行试剩下的入口；把竞速的失败原因留住，
+		// 串行也失败时优先报它（更接近「网络到底封了什么」）。
+		out, tun2, c2, err2 := e.dialSequential(ctx, cands)
+		if err2 == nil {
+			return out, tun2, c2, nil
+		}
+		return attempt{}, nil, nil, err
+	}
+	return attempt{}, nil, nil, errors.New("没有可用的入口")
+}
+
+func labelsOf(cands []attempt) []string {
+	out := make([]string, 0, len(cands))
+	for _, c := range cands {
+		out = append(out, c.label())
+	}
+	return out
+}
+
+// dialSequential 按计划顺序试，跳过已经参加过竞速的入口。
+func (e *session) dialSequential(ctx context.Context, raced []attempt) (attempt, *masqueTunnel, context.CancelFunc, error) {
+	seen := map[string]bool{}
+	for _, a := range raced {
+		seen[a.label()] = true
+	}
+
+	var lastErr error
+	for _, a := range e.plan {
+		if seen[a.label()] {
+			continue
+		}
+		tries := triesPerEP
+		if a.useH2 {
+			tries = 1
+		}
+		for try := 0; try < tries; try++ {
+			if ctx.Err() != nil {
+				return attempt{}, nil, nil, ctx.Err()
+			}
+			setPhase(phaseConnecting, a.label())
+			logln("dial %s", a.label())
+			tun, cancel, err := e.dialOnce(ctx, a)
+			if err != nil {
+				// 同一入口按计划重试（H3 两次、H2 一次）；仍失败再换下一个入口。
+				lastErr = err
+				logln("dial failed %s: %v", a.label(), err)
+				continue
+			}
+			return a, tun, cancel, nil
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("所有入口均不可用")
+	}
+	return attempt{}, nil, nil, lastErr
 }
 
 // pump 双向搬运数据包，任意一侧出错即结束本次隧道（由上层决定重连还是换入口）。
@@ -352,7 +496,7 @@ func (e *session) pump(ctx context.Context, m *masqueTunnel) error {
 			}
 			readFails = 0
 			e.down.Add(int64(len(pkt)))
-				if err := e.tun.writePacket(pkt); err != nil {
+			if err := e.tun.writePacket(pkt); err != nil {
 				errCh <- fmt.Errorf("写入 TUN 失败: %v", err)
 				return
 			}

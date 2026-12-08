@@ -3,12 +3,22 @@
 package engine
 
 import (
+	"encoding/json"
 	"os"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+// phase 从 JSON 状态里取出 phase，避免测试依赖状态字符串的具体编码。
+func testPhase() string {
+	var s struct {
+		Phase string `json:"phase"`
+	}
+	_ = json.Unmarshal([]byte(Status()), &s)
+	return s.Phase
+}
 
 /*
 TestLiveLifecycle 验证「启动 → 连上 → 停止」不会卡住。
@@ -28,29 +38,24 @@ func TestLiveLifecycle(t *testing.T) {
 	}
 	defer unix.Close(fds[1])
 
-	if err := Start(fds[0], 1280, "h3", raw, ""); err != nil {
+	if err := Start(fds[0], 1280, "h3", raw, "", -1, -1); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
 	deadline := time.Now().Add(20 * time.Second)
-	var st string
-	for time.Now().Before(deadline) {
-		st = Status()
-		if len(st) >= 9 && st[:9] == "connected" {
-			break
-		}
+	for time.Now().Before(deadline) && testPhase() != "connected" {
 		time.Sleep(200 * time.Millisecond)
 	}
-	if len(st) < 9 || st[:9] != "connected" {
+	if testPhase() != "connected" {
 		Stop()
-		t.Fatalf("20 秒内没连上，最后状态: %s", st)
+		t.Fatalf("20 秒内没连上，最后状态: %s", Status())
 	}
-	t.Logf("已连上: %s", st)
+	t.Logf("已连上: %s", Status())
 
 	// 空转 2 秒，确保 pump 两根线程都在正常阻塞等待
 	time.Sleep(2 * time.Second)
-	if s := Status(); len(s) < 9 || s[:9] != "connected" {
-		t.Errorf("空转后状态异常: %s", s)
+	if testPhase() != "connected" {
+		t.Errorf("空转后状态异常: %s", Status())
 	}
 
 	done := make(chan struct{})

@@ -75,7 +75,7 @@ func TestLiveTunnel(t *testing.T) {
 		if c.useH2 {
 			ep = &net.TCPAddr{IP: net.ParseIP(c.ingress), Port: h2Port}
 		}
-		tn, err := dialMasque(ctx, tlsCfg, c.useH2, ep)
+		tn, err := dialMasque(ctx, tlsCfg, c.useH2, ep, -1, -1)
 		if err != nil {
 			cancel()
 			t.Errorf("%s 建连失败: %v", c.name, err)
@@ -113,7 +113,7 @@ func TestLiveScan(t *testing.T) {
 				ep = &net.TCPAddr{IP: net.ParseIP(ip), Port: port}
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			tn, err := dialMasque(ctx, tlsCfg, useH2, ep)
+			tn, err := dialMasque(ctx, tlsCfg, useH2, ep, -1, -1)
 			cancel()
 			if err != nil {
 				t.Logf("%-16s %s 失败: %v", ip, proto, err)

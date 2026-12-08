@@ -3,7 +3,7 @@
 给 Lumen Android 客户端内嵌的 Go 网络引擎：**MASQUE-H3（QUIC/UDP 443）** + **MASQUE-H2（TLS/TCP 443）**，
 与原有的 WG（wireguard-go）通道并列，构成三条隧道。
 
-产物是 `liblumenengine.so`（arm64-v8a / armeabi-v7a / x86_64），通过 6 个 JNI 方法对上提供服务。
+产物是 `liblumenengine.so`（arm64-v8a / armeabi-v7a / x86_64），通过 7 个 JNI 方法对上提供服务。
 接入方式见 [docs/INTEGRATION.md](docs/INTEGRATION.md)。
 
 ## 为什么是这套设计
@@ -44,10 +44,10 @@ LUMEN_LIVE=1 LUMEN_SCAN=1 go test ./engine -run TestLiveScan -v -timeout 180s
 
 ```
 engine/            引擎实现（注册、TLS 钉扎、H3/H2 拨号、双向包泵、TUN 适配）
-jni.go             6 个 JNI 入口
+jni.go             7 个 JNI 入口
 jni_helpers.c      JNI 字符串编解码垫片（不回调 Java）
 android/jniLibs/   预编译的三份 .so
-android/.../core   Kotlin 桥（GoEngine / MasqueChannel）
+android/.../core   Kotlin 桥（GoEngine / MasqueTransport）
 scripts/           NDK 交叉编译脚本
 ```
 

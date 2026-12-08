@@ -1,0 +1,24 @@
+name: go
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  vet-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      # 纯逻辑测试（拨号计划顺序、状态 JSON 形状）；真实网络用例靠 LUMEN_LIVE=1 显式开启。
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test ./engine -v -count=1
+      - name: build (linux)
+        run: CGO_ENABLED=0 GOOS=linux go build ./...
