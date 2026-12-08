@@ -6,9 +6,20 @@ package main
 #include <stdlib.h>
 #include <jni.h>
 
-extern jstring lumen_jstr(JNIEnv *, const char *);
-extern const char *lumen_getstr(JNIEnv *, jstring);
-extern void lumen_putstr(JNIEnv *, jstring, const char *);
+// 垫片直接内联在这里，避免根目录放 .c 文件：GOOS=linux CGO_ENABLED=0
+// 的 CI 会报 "C source files not allowed when not using cgo"。
+// Go 侧只做字符串编解码，不回调 Java，所以不需要缓存 jclass。
+static jstring lumen_jstr(JNIEnv *env, const char *s) {
+	if (s == NULL) s = "";
+	return (*env)->NewStringUTF(env, s);
+}
+static const char *lumen_getstr(JNIEnv *env, jstring s) {
+	if (s == NULL) return "";
+	return (*env)->GetStringUTFChars(env, s, NULL);
+}
+static void lumen_putstr(JNIEnv *env, jstring s, const char *p) {
+	if (s != NULL && p != NULL) (*env)->ReleaseStringUTFChars(env, s, p);
+}
 */
 import "C"
 
