@@ -143,6 +143,9 @@ var (
 )
 
 func Start(fd, mtu int, mode, profileJSON, override string, udpFd, tcpFd int) error {
+	if mode == "wg" {
+		return startWireGuard(fd, mtu, profileJSON, override)
+	}
 	prof, err := parseProfile(profileJSON)
 	if err != nil {
 		return err
@@ -189,6 +192,7 @@ func Start(fd, mtu int, mode, profileJSON, override string, udpFd, tcpFd int) er
 }
 
 func Stop() {
+	stopWireGuard()
 	engMu.Lock()
 	e := current
 	current = nil
@@ -558,8 +562,11 @@ func Stats() (int64, int64) {
 	engMu.Lock()
 	e := current
 	engMu.Unlock()
-	if e == nil {
-		return 0, 0
+	if e != nil {
+		return e.up.Load(), e.down.Load()
 	}
-	return e.up.Load(), e.down.Load()
+	if up, down, ok := wgStats(); ok {
+		return up, down
+	}
+	return 0, 0
 }

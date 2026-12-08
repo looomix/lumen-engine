@@ -86,11 +86,11 @@ type apiPeer struct {
 }
 
 type apiAccount struct {
-	ID    string `json:"id"`
-	Token string `json:"token"`
+	ID     string `json:"id"`
+	Token  string `json:"token"`
 	Config struct {
-		ClientID string `json:"client_id"`
-		Peers    []apiPeer
+		ClientID  string `json:"client_id"`
+		Peers     []apiPeer
 		Interface struct {
 			Addresses struct {
 				V4 string `json:"v4"`

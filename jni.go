@@ -102,5 +102,28 @@ func Java_com_lumen_network_core_GoEngine_nativeRegister(env unsafe.Pointer, cls
 	return jstrOut(env, profile)
 }
 
+//export Java_com_lumen_network_core_GoEngine_nativeKeyPair
+func Java_com_lumen_network_core_GoEngine_nativeKeyPair(env unsafe.Pointer, cls C.jobject) C.jstring {
+	pair, err := engine.KeyPairBase64()
+	if err != nil {
+		return jstrOut(env, "ERR: "+err.Error())
+	}
+	return jstrOut(env, pair)
+}
+
+//export Java_com_lumen_network_core_GoEngine_nativeWgFds
+func Java_com_lumen_network_core_GoEngine_nativeWgFds(env unsafe.Pointer, cls C.jobject) C.jstring {
+	fd4, fd6 := engine.WgFds()
+	return jstrOut(env, fmt.Sprintf("%d|%d", fd4, fd6))
+}
+
+//export Java_com_lumen_network_core_GoEngine_nativeWgStartIO
+func Java_com_lumen_network_core_GoEngine_nativeWgStartIO(env unsafe.Pointer, cls C.jobject) C.jstring {
+	if err := engine.WgStartIO(); err != nil {
+		return jstrOut(env, "ERR: "+err.Error())
+	}
+	return jstrOut(env, "")
+}
+
 // c-shared 必须有 main 包，但不会作为可执行程序运行。
 func main() {}
