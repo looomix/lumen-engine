@@ -5,8 +5,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +24,7 @@ const (
 	dialBudget = 10 * time.Second
 	backoff    = 1500 * time.Millisecond
 	triesPerEP = 2
+	maxSoftErrors = 20 // 连续「软错误」上限：超过就认定隧道已坏，交给上层重连
 	headroom   = 1 // CONNECT-IP context ID 0 编成一个字节的 varint，出方向要留这个空位
 )
 
@@ -125,6 +129,10 @@ type session struct {
 	tls    *tls.Config
 	mode   string
 	plan   []attempt
+	udpFd  int
+	tcpFd  int
+	up     atomic.Int64
+	down   atomic.Int64
 }
 
 var (
@@ -134,7 +142,7 @@ var (
 	lastGood atomic.Value // string
 )
 
-func Start(fd, mtu int, mode, profileJSON, override string) error {
+func Start(fd, mtu int, mode, profileJSON, override string, udpFd, tcpFd int) error {
 	prof, err := parseProfile(profileJSON)
 	if err != nil {
 		return err
@@ -162,6 +170,8 @@ func Start(fd, mtu int, mode, profileJSON, override string) error {
 		tls:    tlsCfg,
 		mode:   mode,
 		plan:   buildPlan(mode, override, lastGoodOf()),
+		udpFd:  udpFd,
+		tcpFd:  tcpFd,
 	}
 
 	engMu.Lock()
@@ -199,32 +209,45 @@ func (e *session) stop() {
 	e.cancel()
 	<-e.done
 	e.tun.close()
+	setPhase(phaseIdle, "")
 }
 
 func (e *session) run(ctx context.Context) {
 	defer close(e.done)
-	defer setPhase(phaseIdle, "")
 
 	var lastErr error
 	for _, a := range e.plan {
 		if ctx.Err() != nil {
 			return
 		}
-		for try := 0; try < triesPerEP; try++ {
+		// H2 的 TCP transport 一旦建过隧道就作废（重试复用只会拿到对端的残包），
+		// 所以 H2 每次只给一次机会，重建 socket 交给上层。
+		tries := triesPerEP
+		if a.useH2 {
+			tries = 1
+		}
+		for try := 0; try < tries; try++ {
 			if ctx.Err() != nil {
 				return
 			}
 			setPhase(phaseConnecting, a.label())
 			logln("dial %s", a.label())
 
-			dctx, cancel := context.WithTimeout(ctx, dialBudget)
-			tun, err := dialMasque(dctx, e.tls, a.useH2, a.addr)
-			cancel()
+			// 拨号用的 context 必须活到隧道结束：CONNECT-IP 的请求 ctx 一旦被取消，
+			// 已建立的流会被对端 RESET，表现为「刚连上就 context canceled」。
+			// 因此这里用「超时只用来掐拨号」的做法：定时器到点取消，拨成功后把取消权交给隧道。
+			dctx, dcancel := context.WithCancel(ctx)
+			timer := time.AfterFunc(dialBudget, dcancel)
+			tun, err := dialMasque(dctx, e.tls, a.useH2, a.addr, e.udpFd, e.tcpFd)
+			timer.Stop()
 			if err != nil {
+				dcancel()
 				lastErr = err
 				logln("dial failed %s: %v", a.label(), err)
 				break // 该入口不通，换下一个
 			}
+			// 隧道关闭时再取消这个 ctx：CONNECT-IP 的流依赖它活着。
+			tun.cleanup = append(tun.cleanup, dcancel)
 
 			setPhase(phaseConnected, a.label())
 			lastGood.Store(a.host())
@@ -275,6 +298,7 @@ func (e *session) pump(ctx context.Context, m *masqueTunnel) error {
 	go func() {
 		defer wg.Done()
 		buf := make([]byte, e.tun.mtu+headroom)
+		writeFails := 0
 		for {
 			if pctx.Err() != nil {
 				return
@@ -284,16 +308,21 @@ func (e *session) pump(ctx context.Context, m *masqueTunnel) error {
 				errCh <- err
 				return
 			}
+			e.up.Add(int64(n))
 			icmp, err := m.ip.WritePacketBuffer(buf, headroom, n)
 			if err != nil {
-				var ce *connectip.CloseError
-				if errors.As(err, &ce) {
+				if fatalTunnelErr(err) {
 					errCh <- fmt.Errorf("隧道已关闭: %v", err)
+					return
+				}
+				if writeFails++; writeFails > maxSoftErrors {
+					errCh <- fmt.Errorf("连续发送失败: %v", err)
 					return
 				}
 				logln("发送失败（继续）: %v", err)
 				continue
 			}
+			writeFails = 0
 			if len(icmp) > 0 {
 				if err := e.tun.writePacket(icmp); err != nil {
 					errCh <- fmt.Errorf("回写 ICMP 失败: %v", err)
@@ -306,18 +335,24 @@ func (e *session) pump(ctx context.Context, m *masqueTunnel) error {
 	// 隧道 -> TUN
 	go func() {
 		defer wg.Done()
+		readFails := 0
 		for {
 			pkt, err := m.ip.ReadPacketZeroCopy(true)
 			if err != nil {
-				var ce *connectip.CloseError
-				if errors.As(err, &ce) || pctx.Err() != nil {
+				if fatalTunnelErr(err) || pctx.Err() != nil {
 					errCh <- fmt.Errorf("读取失败: %v", err)
+					return
+				}
+				if readFails++; readFails > maxSoftErrors {
+					errCh <- fmt.Errorf("连续读取失败: %v", err)
 					return
 				}
 				logln("读取异常（继续）: %v", err)
 				continue
 			}
-			if err := e.tun.writePacket(pkt); err != nil {
+			readFails = 0
+			e.down.Add(int64(len(pkt)))
+				if err := e.tun.writePacket(pkt); err != nil {
 				errCh <- fmt.Errorf("写入 TUN 失败: %v", err)
 				return
 			}
@@ -338,6 +373,28 @@ func (e *session) pump(ctx context.Context, m *masqueTunnel) error {
 	return first
 }
 
+// fatalTunnelErr 判断错误是否意味着这条隧道已经彻底不可用。
+// 这类错误必须立刻退出 pump：connect-ip 关闭后 Read/Write 会一直返回
+// 「closed pipe / context canceled」，如果还按「继续」处理，两个 goroutine 会空转，
+// 既把日志刷爆也把 CPU 吃满，而引擎永远不回上层「隧道已断」。
+func fatalTunnelErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ce *connectip.CloseError
+	if errors.As(err, &ce) {
+		return true
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, os.ErrClosed) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "closed pipe") ||
+		strings.Contains(msg, "context canceled") ||
+		strings.Contains(msg, "隧道已关闭")
+}
+
 func sleep(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -351,3 +408,14 @@ func sleep(ctx context.Context, d time.Duration) error {
 
 // LastGood 返回上次成功连通的入口 IP，供 Kotlin 侧持久化后下次优先尝试。
 func LastGood() string { return lastGoodOf() }
+
+// Stats 返回本次会话累计的上行/下行字节数，供界面显示。
+func Stats() (int64, int64) {
+	engMu.Lock()
+	e := current
+	engMu.Unlock()
+	if e == nil {
+		return 0, 0
+	}
+	return e.up.Load(), e.down.Load()
+}
